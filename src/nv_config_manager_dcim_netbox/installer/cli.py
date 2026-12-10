@@ -532,7 +532,23 @@ def _up_options(fn):
             "--kind-load/--no-kind-load",
             default=True,
             show_default=True,
-            help="Load the locally-built images into the kind node. Disable for a real cluster.",
+            help="Load the locally-built images into the kind node. Disable for a real cluster; "
+            "NVCM's images then come from the profile's images.registry.",
+        ),
+        click.option(
+            "--profile",
+            type=click.Path(exists=True, dir_okay=False, path_type=Path),
+            default=None,
+            help="Base NVCM install config to start from (default: the shipped "
+            "local-netbox.yaml). Set images.registry / images.tag / images.pull_secret "
+            "here for --no-kind-load.",
+        ),
+        click.option(
+            "--ngc-api-key",
+            envvar="NGC_API_KEY",
+            default="",
+            help="Password for the profile's image pull secret, as NVCM's `deploy "
+            "--ngc-api-key`. Used with --no-kind-load; never written to --config-out.",
         ),
     ]
     for option in reversed(options):
@@ -645,6 +661,8 @@ def up(
     kind_cluster: str,
     create_cluster: bool,
     kind_load: bool,
+    profile: Path | None,
+    ngc_api_key: str,
 ) -> None:
     """Bring up NetBox + NVCM on the current cluster.
 
@@ -666,7 +684,17 @@ def up(
 
     # Both refs resolved up front: the same values are loaded into the node and
     # written into NVCM's config, so they cannot disagree.
-    profile = cfg.load_profile()
+    profile = cfg.load_profile(profile)
+    if not kind_load and not ngc_api_key and not (profile.get("images") or {}).get("registry"):
+        # NVCM falls back to its own nvcr.io registry, which needs a pull secret.
+        click.secho(
+            "warning: --no-kind-load pulls NVCM's images from NVCM's default registry "
+            "(nvcr.io), but no --ngc-api-key was given and the profile sets no "
+            "images.registry; pods may fail to pull. Pass --ngc-api-key, or --profile "
+            "with your own images.registry.",
+            fg="yellow",
+            err=True,
+        )
     provider_ref = _config_options(
         profile, api_token=token, namespace=namespace, size=size, provider_image=provider_image
     ).provider_image
@@ -787,11 +815,19 @@ def up(
     if skip_nvcm:
         step += 1
         _step(step, total, "NetBox is up; NVCM was not deployed")
+        if kind_load:
+            image_args = (
+                f"--image-source local --build-images --load-kind --kind-cluster {kind_cluster}"
+            )
+        else:
+            # The key itself is never echoed; NVCM's deploy takes it as a flag.
+            image_args = "--image-source registry"
+            if ngc_api_key:
+                image_args += ' --ngc-api-key "$NGC_API_KEY"'
         click.echo(
             f"\nNetBox holds the API token in {written}. Deploy NVCM against it with:\n"
             f"  nvcm-netbox deploy {written} \\\n"
-            f"    --image-source local --build-images --load-kind "
-            f"--kind-cluster {kind_cluster} \\\n"
+            f"    {image_args} \\\n"
             "    --install-envoy-gateway --install-cnpg-operator --install-cert-manager\n"
             "\nThen `nvcm-netbox verify` to check the change-event loop."
         )
@@ -799,6 +835,10 @@ def up(
 
     assert repo is not None
     install_config = NVConfigManagerInstallConfig.model_validate(config)
+    if ngc_api_key:
+        # As NVCM's `deploy --ngc-api-key`: applied in memory only, so the key
+        # never lands in the config file written above.
+        install_config.images.pull_secret.password = ngc_api_key
     deployer = NetBoxDeployer(
         install_config,
         DeployOptions(

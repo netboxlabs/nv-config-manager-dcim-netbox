@@ -181,10 +181,21 @@ make topology                      # air_trial, 7 devices
 make topology BLUEPRINT=air_superpod   # 24 devices
 ```
 
-`--no-kind-load` uses registry images for NVCM and skips local NVCM builds.
-It preserves the profile's image registry, tag, pull credentials and overrides.
-NetBox and provider wheelhouse images must also be available to the target cluster;
-select their registry references with `--netbox-image` and `--provider-image`.
+`--no-kind-load` uses registry images for NVCM and skips local NVCM builds,
+as NVCM's `deploy --image-source registry` does. The shipped profile names no
+registry, so NVCM falls back to its default (`nvcr.io`), which needs an NGC key
+for the pull secret. Either pass the key, or start from your own profile whose
+`images` block names your registry, tag and pull secret:
+
+```bash
+NGC_API_KEY=... .venv/bin/nvcm-netbox up --no-kind-load        # nvcr.io
+.venv/bin/nvcm-netbox up --no-kind-load --profile my-profile.yaml --ngc-api-key ...
+```
+
+The key is applied in memory only, never written to `--config-out`. NetBox and
+provider wheelhouse images must also be available to the target cluster; select
+their registry references with `--netbox-image`, `--netbox-tag` and
+`--provider-image`.
 
 The blueprints come from `development/mock_topology/context/` in your NVCM
 checkout.

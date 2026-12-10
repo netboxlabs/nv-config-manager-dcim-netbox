@@ -3,7 +3,10 @@
 ## 0.1.0 (unreleased)
 
 - Use registry images without local NVCM builds for `up --no-kind-load`,
-  preserving compatibility with NVCM's local-cluster deployment guard.
+  preserving compatibility with NVCM's local-cluster deployment guard. `up` and
+  `netbox up` take `--profile` and `--ngc-api-key` (or `$NGC_API_KEY`) so the
+  registry and its pull secret can be set as with NVCM's `deploy`, and the
+  `deploy` command `netbox up` prints now matches the image source it wrote.
 
 - Initial release of the NetBox DCIM provider.
 - Package discovery via the `nv_config_manager.dcim` entry point, provider
