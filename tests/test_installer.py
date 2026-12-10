@@ -19,6 +19,7 @@ import pytest
 import yaml
 from click.testing import CliRunner
 from nv_config_manager_dcim import DCIM_EVENT_CONTRACT_VERSION
+from nv_config_manager_installer.deployer import Deployer
 
 from nv_config_manager_dcim_netbox.installer import cli, cluster
 from nv_config_manager_dcim_netbox.installer import config as cfg
@@ -408,10 +409,19 @@ def _up_with_cluster_mocked(monkeypatch, *, kind_exists=True):
     monkeypatch.setattr(cli.NetBoxDeployer, "run", lambda self: True)
 
 
-def test_up_uses_the_inherited_deployer_with_provider_settings(monkeypatch, tmp_path):
+@pytest.mark.parametrize("kind_load", [False, True])
+def test_up_uses_the_inherited_deployer_with_provider_settings(monkeypatch, tmp_path, kind_load):
     captured = {}
     _up_with_cluster_mocked(monkeypatch)
     repo = _nvcm_stub()
+    original_load_profile = cfg.load_profile
+
+    def registry_profile(path=None):
+        profile = original_load_profile(path)
+        profile["images"] = {"registry": "registry.example/nvcm", "tag": "v1.2.3"}
+        return profile
+
+    monkeypatch.setattr(cfg, "load_profile", registry_profile)
 
     class RecordingDeployer:
         def __init__(self, config, options, netbox, callback):
@@ -421,12 +431,15 @@ def test_up_uses_the_inherited_deployer_with_provider_settings(monkeypatch, tmp_
             return True
 
     monkeypatch.setattr(cli, "NetBoxDeployer", RecordingDeployer)
+    monkeypatch.setattr(cli, "require_tools", lambda *args: None)
+    monkeypatch.setattr(cluster, "check_image_arch", lambda *args: None)
+    monkeypatch.setattr(cluster, "load_images_into_kind", lambda *args: None)
 
     result = CliRunner().invoke(
         cli.main,
         [
             "up",
-            "--no-kind-load",
+            "--kind-load" if kind_load else "--no-kind-load",
             "--skip-verify",
             "--config-out",
             str(tmp_path / "install.yaml"),
@@ -436,14 +449,207 @@ def test_up_uses_the_inherited_deployer_with_provider_settings(monkeypatch, tmp_
     )
     assert result.exit_code == 0, result.output
     assert captured["config"].dcim.provider == "netbox"
-    assert captured["config"].images.source.value == "local"
+    expected_source = "local" if kind_load else "registry"
+    assert captured["config"].images.source.value == expected_source
+    assert captured["config"].images.registry == "registry.example/nvcm"
+    assert captured["config"].images.tag == "v1.2.3"
+    saved = yaml.safe_load((tmp_path / "install.yaml").read_text())
+    assert saved["images"]["source"] == expected_source
+    assert captured["options"].build_images is kind_load
+    if not kind_load:
+        deployer = Deployer(captured["config"], captured["options"])
+        deployer._validate_local_cluster_target("production", "https://api.example.com:6443")
     # .resolve(), as _resolve_nvcm_repo does: on macOS tmp_path is under
     # /var/folders, a symlink to /private/var/folders, so the bare paths differ.
     assert captured["options"].project_root == repo.resolve()
-    assert captured["options"].load_kind is False
+    assert captured["options"].load_kind is kind_load
     assert captured["netbox"].chart == _CHART.resolve()
     assert captured["netbox"].image_repository == "nv-config-manager-netbox"
-    assert "[4/4]" in result.output
+
+
+def test_up_registry_mode_takes_profile_and_ngc_key_like_nvcm_deploy(monkeypatch, tmp_path):
+    """`--no-kind-load` pulls from a registry, so `up` must accept what NVCM's
+    `deploy` uses to make that registry work: a config naming it, and the pull
+    secret's key. The key is applied in memory only, never written to disk."""
+    captured = {}
+    _up_with_cluster_mocked(monkeypatch)
+    profile = cfg.load_profile()
+    profile["images"] = {
+        "registry": "registry.example/nvcm",
+        "tag": "v9.9.9",
+        "pull_secret": {"name": "regcred-example", "server": "registry.example"},
+    }
+    profile_path = tmp_path / "profile.yaml"
+    profile_path.write_text(yaml.safe_dump(profile))
+
+    class RecordingDeployer:
+        def __init__(self, config, options, netbox, callback):
+            captured.update(config=config, options=options)
+
+        def run(self):
+            return True
+
+    monkeypatch.setattr(cli, "NetBoxDeployer", RecordingDeployer)
+    monkeypatch.setattr(cli, "require_tools", lambda *args: None)
+    out = tmp_path / "install.yaml"
+    result = CliRunner().invoke(
+        cli.main,
+        [
+            "up",
+            "--no-kind-load",
+            "--skip-verify",
+            "--profile",
+            str(profile_path),
+            "--ngc-api-key",
+            "s3cret-key",
+            "--config-out",
+            str(out),
+            "--nvcm-repo",
+            str(_nvcm_stub()),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    images = captured["config"].images
+    assert images.source.value == "registry"
+    assert images.registry == "registry.example/nvcm"
+    assert images.tag == "v9.9.9"
+    assert images.pull_secret.name == "regcred-example"
+    assert images.pull_secret.password == "s3cret-key"
+    assert captured["options"].build_images is False
+    assert captured["options"].load_kind is False
+    assert "s3cret-key" not in out.read_text()
+    assert "s3cret-key" not in result.output
+    assert "warning" not in result.output
+
+
+@pytest.mark.parametrize("kind_load", [False, True])
+def test_up_accepts_a_profile_with_an_empty_images_key(monkeypatch, tmp_path, kind_load):
+    """A bare `images:` (e.g. its body commented out) loads as None; `up` must
+    still write the source rather than fail after NetBox is deployed."""
+    captured = {}
+    _up_with_cluster_mocked(monkeypatch)
+    profile = cfg.load_profile()
+    profile["images"] = None
+    profile_path = tmp_path / "profile.yaml"
+    profile_path.write_text(yaml.safe_dump(profile))
+
+    class RecordingDeployer:
+        def __init__(self, config, options, netbox, callback):
+            captured.update(config=config)
+
+        def run(self):
+            return True
+
+    monkeypatch.setattr(cli, "NetBoxDeployer", RecordingDeployer)
+    monkeypatch.setattr(cli, "require_tools", lambda *args: None)
+    monkeypatch.setattr(cluster, "check_image_arch", lambda *args: None)
+    monkeypatch.setattr(cluster, "load_images_into_kind", lambda *args: None)
+    out = tmp_path / "install.yaml"
+    result = CliRunner().invoke(
+        cli.main,
+        [
+            "up",
+            "--kind-load" if kind_load else "--no-kind-load",
+            "--skip-verify",
+            "--profile",
+            str(profile_path),
+            "--config-out",
+            str(out),
+            "--nvcm-repo",
+            str(_nvcm_stub()),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    expected = "local" if kind_load else "registry"
+    assert captured["config"].images.source.value == expected
+    assert yaml.safe_load(out.read_text())["images"]["source"] == expected
+
+
+def test_up_registry_mode_takes_ngc_key_from_env(monkeypatch, tmp_path):
+    captured = {}
+    _up_with_cluster_mocked(monkeypatch)
+
+    class RecordingDeployer:
+        def __init__(self, config, options, netbox, callback):
+            captured.update(config=config)
+
+        def run(self):
+            return True
+
+    monkeypatch.setattr(cli, "NetBoxDeployer", RecordingDeployer)
+    monkeypatch.setattr(cli, "require_tools", lambda *args: None)
+    result = CliRunner().invoke(
+        cli.main,
+        [
+            "up",
+            "--no-kind-load",
+            "--skip-verify",
+            "--config-out",
+            str(tmp_path / "install.yaml"),
+            "--nvcm-repo",
+            str(_nvcm_stub()),
+        ],
+        env={"NGC_API_KEY": "from-env"},
+    )
+    assert result.exit_code == 0, result.output
+    assert captured["config"].images.pull_secret.password == "from-env"
+
+
+def test_up_registry_mode_warns_when_nothing_can_authenticate_the_pull(monkeypatch, tmp_path):
+    _up_with_cluster_mocked(monkeypatch)
+    monkeypatch.setattr(cli, "require_tools", lambda *args: None)
+    monkeypatch.delenv("NGC_API_KEY", raising=False)
+    result = CliRunner().invoke(
+        cli.main,
+        [
+            "up",
+            "--no-kind-load",
+            "--skip-verify",
+            "--config-out",
+            str(tmp_path / "install.yaml"),
+            "--nvcm-repo",
+            str(_nvcm_stub()),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert "--ngc-api-key" in result.output
+    assert "warning" in result.output
+
+
+@pytest.mark.parametrize("kind_load", [False, True])
+def test_netbox_up_prints_a_deploy_command_matching_the_image_source(
+    monkeypatch, tmp_path, kind_load
+):
+    """The printed follow-up must not undo the source `netbox up` wrote: with
+    --no-kind-load it is a registry deploy, which NVCM's guard refuses to
+    combine with --load-kind on a non-kind context."""
+    _up_with_cluster_mocked(monkeypatch)
+    monkeypatch.setattr(cli, "require_tools", lambda *args: None)
+    monkeypatch.setattr(cluster, "check_image_arch", lambda *args: None)
+    monkeypatch.setattr(cluster, "load_images_into_kind", lambda *args: None)
+    monkeypatch.setattr(cli, "_nats_password", lambda *args: "pw")
+    result = CliRunner().invoke(
+        cli.main,
+        [
+            "netbox",
+            "up",
+            "--kind-load" if kind_load else "--no-kind-load",
+            "--ngc-api-key",
+            "s3cret-key",
+            "--config-out",
+            str(tmp_path / "install.yaml"),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    hint = result.output.split("Deploy NVCM against it with:")[1]
+    if kind_load:
+        assert "--image-source local --build-images --load-kind" in hint
+    else:
+        assert "--image-source registry" in hint
+        assert "--load-kind" not in hint
+        assert "--build-images" not in hint
+        assert '--ngc-api-key "$NGC_API_KEY"' in hint
+    assert "s3cret-key" not in result.output
 
 
 def test_up_reports_an_inherited_deployer_failure(monkeypatch, tmp_path):
