@@ -522,6 +522,49 @@ def test_up_registry_mode_takes_profile_and_ngc_key_like_nvcm_deploy(monkeypatch
     assert "warning" not in result.output
 
 
+@pytest.mark.parametrize("kind_load", [False, True])
+def test_up_accepts_a_profile_with_an_empty_images_key(monkeypatch, tmp_path, kind_load):
+    """A bare `images:` (e.g. its body commented out) loads as None; `up` must
+    still write the source rather than fail after NetBox is deployed."""
+    captured = {}
+    _up_with_cluster_mocked(monkeypatch)
+    profile = cfg.load_profile()
+    profile["images"] = None
+    profile_path = tmp_path / "profile.yaml"
+    profile_path.write_text(yaml.safe_dump(profile))
+
+    class RecordingDeployer:
+        def __init__(self, config, options, netbox, callback):
+            captured.update(config=config)
+
+        def run(self):
+            return True
+
+    monkeypatch.setattr(cli, "NetBoxDeployer", RecordingDeployer)
+    monkeypatch.setattr(cli, "require_tools", lambda *args: None)
+    monkeypatch.setattr(cluster, "check_image_arch", lambda *args: None)
+    monkeypatch.setattr(cluster, "load_images_into_kind", lambda *args: None)
+    out = tmp_path / "install.yaml"
+    result = CliRunner().invoke(
+        cli.main,
+        [
+            "up",
+            "--kind-load" if kind_load else "--no-kind-load",
+            "--skip-verify",
+            "--profile",
+            str(profile_path),
+            "--config-out",
+            str(out),
+            "--nvcm-repo",
+            str(_nvcm_stub()),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    expected = "local" if kind_load else "registry"
+    assert captured["config"].images.source.value == expected
+    assert yaml.safe_load(out.read_text())["images"]["source"] == expected
+
+
 def test_up_registry_mode_takes_ngc_key_from_env(monkeypatch, tmp_path):
     captured = {}
     _up_with_cluster_mocked(monkeypatch)

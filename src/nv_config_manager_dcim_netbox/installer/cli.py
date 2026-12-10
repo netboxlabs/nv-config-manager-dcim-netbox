@@ -807,7 +807,9 @@ def up(
     )
     config = cfg.apply_options(profile, options)
     # Registry deployments must not request local builds or trip NVCM's local-cluster guard.
-    config.setdefault("images", {})["source"] = "local" if kind_load else "registry"
+    # `or {}`, not setdefault: a profile's bare `images:` loads as None.
+    images = config["images"] = config.get("images") or {}
+    images["source"] = "local" if kind_load else "registry"
     # Keep the generated file usable by later standalone installer commands.
     written = cfg.write_config(config, config_out).resolve()
     _ok(f"{written}")
