@@ -178,6 +178,28 @@ def test_network_device_status_flags_default_false_without_a_status_record():
     )
 
 
+def test_network_device_maps_the_oob_ip_without_its_mask():
+    device = _rest_device(oob_ip={"address": "10.255.2.252/24"})
+    nd = network_device_from_rest(device)
+    assert nd.oob_ip == "10.255.2.252"
+    assert nd.primary_ip4 == "10.0.0.1"
+    # The primary IP still comes first; the OOB address is the fallback.
+    assert nd.host == "10.0.0.1"
+
+
+def test_network_device_with_only_an_oob_ip_is_reached_on_it():
+    nd = network_device_from_rest(
+        _rest_device(primary_ip4=None, oob_ip={"address": "10.255.2.252/24"})
+    )
+    assert nd.host == "10.255.2.252"
+
+
+def test_network_device_without_an_oob_ip_maps_it_to_none():
+    nd = network_device_from_rest(_rest_device(oob_ip=None))
+    assert nd.oob_ip is None
+    assert nd.host == "10.0.0.1"
+
+
 def test_network_device_status_flags_ignore_device_custom_fields():
     # A hand-created or imported nvcm_* custom field is not a status record.
     device = _rest_device(custom_fields={"nvcm_render_enabled": True, "nvcm_ztp_enabled": True})

@@ -254,6 +254,10 @@ def network_device_from_rest(
         platform=platform_from_slug(slug_of(device.get("platform")) or None, name),
         primary_ip4=strip_mask((device.get("primary_ip4") or {}).get("address")),
         primary_ip6=strip_mask((device.get("primary_ip6") or {}).get("address")),
+        # NetBox's out-of-band management IP. NVCM falls back to it when the
+        # device has no primary IP (``NetworkDeviceData.host``); SDKs without
+        # the field ignore it.
+        oob_ip=strip_mask((device.get("oob_ip") or {}).get("address")),
         intent=device.get("config_context"),
         **{flag: bool((status or {}).get(flag)) for flag in _STATUS_FLAGS},
     )
